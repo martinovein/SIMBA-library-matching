@@ -8,21 +8,15 @@ creates QC and Enrich2-oriented artifacts.
 
 from __future__ import annotations
 
-import argparse
 import csv
-import gzip
 import hashlib
 import json
-import logging
 import math
 import os
 import re
-import shutil
 import statistics
-import sys
 import tempfile
 from collections import Counter, defaultdict
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,7 +28,12 @@ from openpyxl.formatting.rule import CellIsRule
 from openpyxl.styles import Font, PatternFill
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
-PIPELINE_VERSION = "0.1.0"
+from shared.extraction import (
+    Extraction, classify_extracted, extract_orientation, extract_read,
+    find_one, phred_scores, reverse_complement,
+)
+
+PIPELINE_VERSION = "0.2.0"
 REFERENCE_EXPANSION_VERSION = "0.1.0"
 DNA_BASES = set("ACGT")
 NNK_CODONS = [a + b + k for a in "ACGT" for b in "ACGT" for k in "GT"]
@@ -74,9 +73,6 @@ AA3 = {
     "M": "Met", "N": "Asn", "P": "Pro", "Q": "Gln", "R": "Arg",
     "S": "Ser", "T": "Thr", "V": "Val", "W": "Trp", "Y": "Tyr", "*": "Ter",
 }
-
-COMP = str.maketrans("ACGTNacgtn", "TGCANtgcan")
-
 
 @dataclass(frozen=True)
 class Sample:
@@ -135,14 +131,6 @@ class ReferenceBundle:
 
 
 @dataclass
-class Extraction:
-    coding: str
-    coding_qual: str
-    orientation: str
-    reason: str = ""
-
-
-@dataclass
 class SampleResult:
     sample: Sample
     file_size: int
@@ -178,10 +166,6 @@ def translate_dna(seq: str) -> str:
             raise ValueError(f"Invalid codon {codon!r}")
         aa.append(CODON_TABLE[codon])
     return "".join(aa)
-
-
-def reverse_complement(seq: str) -> str:
-    return seq.translate(COMP)[::-1].upper()
 
 
 def sha256_file(path: Path) -> str:
@@ -245,13 +229,14 @@ def load_sheet(path: Path, sheet: str) -> tuple[list[str], list[dict[str, Any]]]
     wb = load_workbook(path, read_only=True, data_only=True)
     ws = wb[sheet]
     rows = list(ws.iter_rows(values_only=True))
-    headers = [str(h).strip() for h in rows[0] if h is not None]
+    wb.close()
+    headers = [str(h).strip() if h is not None else "" for h in rows[0]]
     out = []
     for row in rows[1:]:
         values = list(row[:len(headers)])
         if all(v is None for v in values):
             continue
-        out.append(dict(zip(headers, values)))
+        out.append({h: v for h, v in zip(headers, values) if h})
     return headers, out
 
 
@@ -270,7 +255,7 @@ def find_observed_anchor(full_5: str, full_3: str, anchor5_override: str | None,
     return anchor5, anchor3
 
 
-def validate_and_expand(workbook: Path, data_dir: Path, anchor5: str | None, anchor3: str | None) -> ReferenceBundle:
+def validate_and_expand(workbook: Path, data_dir: Path, anchor5: str | None, anchor3: str | None, filenames=None) -> ReferenceBundle:
     nnk_headers, nnk_rows = load_sheet(workbook, "NNK_library")
     ctrl_headers, ctrl_rows = load_sheet(workbook, "Fixed_controls")
     sample_headers, sample_rows = load_sheet(workbook, "Samples")
@@ -286,6 +271,15 @@ def validate_and_expand(workbook: Path, data_dir: Path, anchor5: str | None, anc
         missing = [c for c in required[sheet] if c not in observed]
         validation_rows.append({"check": f"{sheet} columns", "status": "FAIL" if missing else "PASS", "detail": ",".join(missing) if missing else ",".join(observed)})
         fatal.extend([f"{sheet} missing required column {c}" for c in missing])
+    for sheet, rows in [("NNK_library", nnk_rows), ("Fixed_controls", ctrl_rows), ("Samples", sample_rows)]:
+        for index, row in enumerate(rows, 2):
+            for key in required[sheet]:
+                if key == "time_hours" and row.get("is_common_input"):
+                    continue
+                if row.get(key) in (None, ""):
+                    fatal.append(f"{sheet} row {index}: missing {key} or uncached formula")
+    if not nnk_rows or not sample_rows:
+        fatal.append("Expected NNK designs and sample rows")
 
     if fatal:
         return ReferenceBundle([], [], {}, {}, {}, {}, {}, {}, [], "", "", validation_rows, fatal, warnings)
@@ -306,7 +300,7 @@ def validate_and_expand(workbook: Path, data_dir: Path, anchor5: str | None, anc
         samples.append(Sample(str(r["fastq_filename"]), str(r["sample_id"]), str(r["replicate"]), str(r["bait"]),
                               time_hours, is_common, i))
     manifest_files = [s.fastq_filename for s in samples]
-    data_files = sorted(p.name for p in data_dir.glob("*.gz"))
+    data_files = sorted(filenames) if filenames is not None else sorted(p.name for p in data_dir.glob("*.gz"))
     missing_files = sorted(set(manifest_files) - set(data_files))
     unexpected_files = sorted(set(data_files) - set(manifest_files))
     dup_files = sorted(k for k, v in Counter(manifest_files).items() if v > 1)
@@ -427,9 +421,11 @@ def validate_and_expand(workbook: Path, data_dir: Path, anchor5: str | None, anc
             else:
                 fatal.append(f"{cid}: control DNA translates to {translated}, reverse complement translates to {rc_translated}, expected {pep}")
         if dna in seq_to_control:
-            warnings.append(f"Duplicate fixed control sequence: {cid} and {seq_to_control[dna]}")
+            fatal.append(f"Duplicate fixed control sequence: {cid} and {seq_to_control[dna]}")
         if dna in seq_to_variant:
             fatal.append(f"{cid}: fixed control sequence is indistinguishable from NNK reference {seq_to_variant[dna]}")
+        if cid in controls:
+            fatal.append(f"Duplicate control_id {cid}")
         seq_to_control[dna] = cid
         controls[cid] = ControlRef(cid, str(r["control_type"]), pep, dna, str(r["expected_function"]), translation_orientation)
 
@@ -445,152 +441,21 @@ def validate_and_expand(workbook: Path, data_dir: Path, anchor5: str | None, anc
                            validation_rows, fatal, warnings)
 
 
-def phred_scores(qual: str) -> list[int]:
-    return [ord(ch) - 33 for ch in qual]
-
-
-def find_one(seq: str, sub: str) -> int | None:
-    first = seq.find(sub)
-    if first < 0:
-        return None
-    second = seq.find(sub, first + 1)
-    if second >= 0:
-        return -2
-    return first
-
-
-def extract_orientation(seq: str, qual: str, anchor5: str, anchor3: str, orientation: str) -> Extraction | None:
-    a5 = find_one(seq, anchor5)
-    a3 = find_one(seq, anchor3)
-    if a5 is None or a3 is None:
-        return None
-    if a5 == -2 or a3 == -2:
-        return Extraction("", "", orientation, "multiple_anchor_matches")
-    start = a5 + len(anchor5)
-    if a3 < start:
-        return Extraction("", "", orientation, "anchor_order")
-    return Extraction(seq[start:a3], qual[start:a3], orientation)
-
-
-def extract_read(seq: str, qual: str, anchor5: str, anchor3: str) -> Extraction | None:
-    seq = seq.upper()
-    fwd = extract_orientation(seq, qual, anchor5, anchor3, "forward")
-    rc_seq = reverse_complement(seq)
-    rc_qual = qual[::-1]
-    rev = extract_orientation(rc_seq, rc_qual, anchor5, anchor3, "reverse_complement")
-    valid = [x for x in [fwd, rev] if x is not None and not x.reason]
-    if len(valid) == 1:
-        return valid[0]
-    if len(valid) > 1:
-        return Extraction("", "", "ambiguous", "both_orientations")
-    reasons = [x.reason for x in [fwd, rev] if x is not None and x.reason]
-    if reasons:
-        return Extraction("", "", "ambiguous", ";".join(reasons))
-    return None
-
-
-def classify_extracted(
-    extraction: Extraction | None,
-    min_base_quality: int,
-    min_mean_quality: float | None,
-    max_n: int,
-    expected_lengths: set[int],
-    seq_to_variant: dict[str, str],
-    seq_to_control: dict[str, str],
-) -> tuple[str, str | None, str | None]:
-    if extraction is None:
-        return "missing_flank", None, None
-    if extraction.reason:
-        return "ambiguous", None, None
-    coding = extraction.coding.upper()
-    if len(coding) not in expected_lengths or len(coding) % 3:
-        return "invalid_length_frame", coding, None
-    quals = phred_scores(extraction.coding_qual)
-    if coding.count("N") > max_n or (quals and min(quals) < min_base_quality):
-        return "low_quality", coding, None
-    if min_mean_quality is not None and quals and statistics.fmean(quals) < min_mean_quality:
-        return "low_quality", coding, None
-    if coding in seq_to_variant:
-        return "mapped_nnk", coding, seq_to_variant[coding]
-    if coding in seq_to_control:
-        return "mapped_control", coding, seq_to_control[coding]
-    return "unexpected", coding, None
-
-
 def iter_fastq(path: Path) -> Iterator[tuple[int, str, str, str, str, str | None]]:
-    with gzip.open(path, "rt", encoding="ascii", errors="replace") as fh:
-        record = 0
-        while True:
-            header = fh.readline()
-            if not header:
-                break
-            seq = fh.readline()
-            plus = fh.readline()
-            qual = fh.readline()
-            record += 1
-            if not qual:
-                yield record, header.rstrip("\n"), seq.rstrip("\n"), plus.rstrip("\n"), "", "truncated_record"
-                break
-            h, s, p, q = header.rstrip("\n"), seq.rstrip("\n"), plus.rstrip("\n"), qual.rstrip("\n")
-            err = None
-            if not h.startswith("@"):
-                err = "header_missing_at"
-            elif not p.startswith("+"):
-                err = "plus_line_missing"
-            elif len(s) != len(q):
-                err = "sequence_quality_length_mismatch"
-            yield record, h, s, p, q, err
+    from shared.fastq_io import Source, records
+    yield from records(Source(path, "", path.stat().st_size, None))
 
 
-def process_sample_worker(args: tuple[dict[str, Any], str, dict[str, Any]]) -> dict[str, Any]:
-    sample_dict, data_dir_s, params = args
-    sample = Sample(**sample_dict)
-    data_dir = Path(data_dir_s)
-    path = data_dir / sample.fastq_filename
-    result = SampleResult(sample=sample, file_size=path.stat().st_size)
-    result.fingerprint = checkpoint_fingerprint(sample, data_dir, params)
-    max_reads = params.get("max_reads_per_file")
-    expected_lengths = set(params["expected_lengths"])
-    for rec_no, _h, seq, _p, qual, err in iter_fastq(path):
-        if max_reads is not None and result.total_reads >= max_reads:
-            break
-        result.total_reads += 1
-        result.read_lengths[len(seq)] += 1
-        if seq and qual:
-            scores = phred_scores(qual)
-            result.total_bases += len(scores)
-            result.mean_quality_sum += sum(scores) / len(scores)
-            result.q20_bases += sum(1 for x in scores if x >= 20)
-            result.q30_bases += sum(1 for x in scores if x >= 30)
-        if err:
-            result.category_counts["malformed"] += 1
-            if len(result.malformed_messages) < 20:
-                result.malformed_messages.append(f"record {rec_no}: {err}")
-            continue
-        extraction = extract_read(seq, qual, params["anchor5"], params["anchor3"])
-        category, coding, ref_id = classify_extracted(
-            extraction,
-            int(params["min_base_quality"]),
-            params.get("min_mean_quality"),
-            int(params["max_n"]),
-            expected_lengths,
-            params["seq_to_variant"],
-            params["seq_to_control"],
-        )
-        result.category_counts[category] += 1
-        if extraction and not extraction.reason:
-            result.orientation_counts[extraction.orientation] += 1
-        if category == "mapped_nnk" and ref_id:
-            result.dna_counts[ref_id] += 1
-        elif category == "mapped_control" and ref_id:
-            result.control_counts[ref_id] += 1
-        elif category == "unexpected" and coding:
-            result.unexpected[coding] += 1
-            result.unexpected_orientation[coding][extraction.orientation if extraction else "unknown"] += 1
-    conserved = sum(result.category_counts[c] for c in READ_CATEGORIES) == result.total_reads
-    if not conserved:
-        result.flags.append("FAIL: count conservation")
-    return serialize_sample_result(result)
+def process_sample_worker(args):
+    """Compatibility entry point for callers using extracted NNK files."""
+    from shared.counting import count
+    from shared.fastq_io import Source
+    fields, folder, params = args
+    sample = Sample(**fields)
+    path = Path(folder) / sample.fastq_filename
+    data = count(Source(path, "", path.stat().st_size, None), sample, params)
+    data["fingerprint"] = checkpoint_fingerprint(sample, Path(folder), params)
+    return data
 
 
 def serialize_sample_result(result: SampleResult) -> dict[str, Any]:
@@ -757,7 +622,6 @@ def count_outputs(bundle: ReferenceBundle, results: list[dict[str, Any]], out: P
     write_enrich2(bundle, results, out / "enrich2")
     qc_sheets, summary = build_qc_sheets(bundle, results, unexpected_rows, params, out)
     write_workbook(out / "QC_report.xlsx", qc_sheets)
-    atomic_write_text(out / "run_summary.json", json.dumps(summary, indent=2, sort_keys=True) + "\n")
     return summary
 
 
@@ -803,6 +667,11 @@ def enrich_variant_name(variant: DnaVariant) -> str:
     return "_wt" if variant.dna_hgvs == "_wt" else variant.dna_hgvs
 
 
+def enrich_endpoints(results):
+    times = {r["sample"]["time_hours"] for r in results if not r["sample"]["is_common_input"]}
+    return [t for t in (32, 44) if {0, 20, 32, t} <= times]
+
+
 def write_enrich2(bundle: ReferenceBundle, results: list[dict[str, Any]], enrich_dir: Path) -> None:
     enrich_dir.mkdir(parents=True, exist_ok=True)
     for parent in bundle.parents:
@@ -822,7 +691,7 @@ def write_enrich2(bundle: ReferenceBundle, results: list[dict[str, Any]], enrich
                     variant_lines.append((enrich_variant_name(var), count))
             lines = ["\tcounts", f"_wt\t{wt_count}"] + [f"{name}\t{count}" for name, count in variant_lines]
             atomic_write_text(pdir / f"{sample.sample_id}.tsv", "\n".join(lines) + "\n")
-        for endpoint in [32, 44]:
+        for endpoint in enrich_endpoints(results):
             times = [0, 20, 32] if endpoint == 32 else [0, 20, 32, 44]
             config = {
                 "name": f"{parent}_t{endpoint}",
@@ -1009,7 +878,7 @@ def build_qc_sheets(bundle: ReferenceBundle, results: list[dict[str, Any]], unex
                                 "valid_header": True, "integer_counts": True, "valid_variant_identifiers": True,
                                 "reconciliation_with_master_counts": "PASS", "enrich2_validation_result": "STRUCTURALLY_CHECKED_NOT_ENRICH2_VALIDATED",
                                 "error_message": "Enrich2 execution/parser validation deferred"})
-        for endpoint in [32, 44]:
+        for endpoint in enrich_endpoints(results):
             path = pdir / f"{parent}_t{endpoint}_config.json"
             enrich_rows.append({"parent": parent, "sample": f"config_t{endpoint}", "path": str(path), "file_exists": path.exists(),
                                 "valid_header": "", "integer_counts": "", "valid_variant_identifiers": "",
@@ -1035,132 +904,14 @@ def build_qc_sheets(bundle: ReferenceBundle, results: list[dict[str, Any]], unex
     return sheets, summary
 
 
-def setup_logging(out: Path, verbose: bool) -> None:
-    out.mkdir(parents=True, exist_ok=True)
-    handlers: list[logging.Handler] = [logging.FileHandler(out / "pipeline.log", mode="w", encoding="utf-8")]
-    handlers.append(logging.StreamHandler(sys.stderr))
-    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=handlers)
+def parse_args(argv=None):
+    from shared.experiment import parse
+    return parse("NNK", argv)
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--workbook", default="library-description.xlsx", type=Path)
-    p.add_argument("--data-dir", default="data", type=Path)
-    p.add_argument("--output-dir", default=Path("outputs/nnk_counting"), type=Path)
-    p.add_argument("--threads", type=int, default=1)
-    p.add_argument("--min-base-quality", type=int, default=20)
-    p.add_argument("--min-mean-quality", type=float, default=None)
-    p.add_argument("--max-n", type=int, default=0)
-    p.add_argument("--anchor5", default=None, help="Override retained 5prime anchor.")
-    p.add_argument("--anchor3", default=None, help="Override retained 3prime anchor.")
-    p.add_argument("--max-reads-per-file", type=int, default=None)
-    p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--force", action="store_true", help="Overwrite an existing output directory.")
-    p.add_argument("--resume", action="store_true", help="Reuse per-sample checkpoint JSON files when present.")
-    p.add_argument("--qc-min-mapping-rate", type=float, default=0.50)
-    p.add_argument("--qc-min-replicate-corr", type=float, default=0.70)
-    p.add_argument("--verbose", action="store_true")
-    return p.parse_args(argv)
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    out = args.output_dir
-    if out.exists() and any(out.iterdir()) and not args.force and not args.dry_run:
-        print(f"Output directory {out} exists and is non-empty; pass --force to overwrite.", file=sys.stderr)
-        return 2
-    if not args.dry_run and out.exists() and args.force:
-        shutil.rmtree(out)
-    out.mkdir(parents=True, exist_ok=True)
-    setup_logging(out, args.verbose)
-    params = vars(args).copy()
-    params["workbook"] = str(args.workbook)
-    params["data_dir"] = str(args.data_dir)
-    params["output_dir"] = str(out)
-    params["workbook_sha256"] = sha256_file(args.workbook)
-    params["pipeline_version"] = PIPELINE_VERSION
-    params["reference_expansion_version"] = REFERENCE_EXPANSION_VERSION
-    params["timestamp_utc"] = datetime.now(timezone.utc).isoformat()
-    logging.info("Corrected workbook SHA-256: %s", params["workbook_sha256"])
-    logging.info("Validating workbook and manifest")
-    bundle = validate_and_expand(args.workbook, args.data_dir, args.anchor5, args.anchor3)
-    logging.info("Workbook sheets validated; parents=%s variants=%d controls=%d samples=%d", ",".join(bundle.parents), len(bundle.dna_variants), len(bundle.controls), len(bundle.samples))
-    logging.info("Selected retained anchors: 5prime=%s 3prime=%s expected coding lengths=%s", bundle.anchor5, bundle.anchor3, bundle.expected_lengths)
-    if bundle.fatal_messages:
-        for msg in bundle.fatal_messages:
-            logging.error(msg)
-        atomic_write_text(out / "run_parameters.json", json.dumps(params, indent=2, sort_keys=True) + "\n")
-        return 1
-    atomic_write_text(out / "run_parameters.json", json.dumps(params, indent=2, sort_keys=True) + "\n")
-    if args.dry_run:
-        dry_summary = {
-            "pipeline_version": PIPELINE_VERSION,
-            "reference_expansion_version": REFERENCE_EXPANSION_VERSION,
-            "workbook_sha256": params.get("workbook_sha256", ""),
-            "parents": bundle.parents,
-            "samples": len(bundle.samples),
-            "unique_nnk_dna_variants": len(bundle.dna_variants),
-            "controls": len(bundle.controls),
-            "anchor5": bundle.anchor5,
-            "anchor3": bundle.anchor3,
-            "expected_coding_lengths": bundle.expected_lengths,
-            "warnings": bundle.warnings,
-        }
-        atomic_write_text(out / "run_summary.json", json.dumps(dry_summary, indent=2, sort_keys=True) + "\n")
-        print(f"DRY RUN PASS: {len(bundle.samples)} samples, {len(bundle.dna_variants)} unique NNK DNA variants, {len(bundle.controls)} controls.")
-        print(f"Workbook SHA-256: {params['workbook_sha256']}")
-        print(f"Anchors: 5prime={bundle.anchor5} 3prime={bundle.anchor3}; expected coding lengths={bundle.expected_lengths}")
-        return 0
-
-    worker_params = {
-        "anchor5": bundle.anchor5, "anchor3": bundle.anchor3, "expected_lengths": bundle.expected_lengths,
-        "min_base_quality": args.min_base_quality, "min_mean_quality": args.min_mean_quality, "max_n": args.max_n,
-        "max_reads_per_file": args.max_reads_per_file, "seq_to_variant": bundle.seq_to_variant, "seq_to_control": bundle.seq_to_control,
-        "workbook_sha256": params.get("workbook_sha256", ""),
-    }
-    checkpoint_dir = out / "checkpoints"
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    sample_dicts = [s.__dict__ for s in bundle.samples]
-    results: list[dict[str, Any]] = []
-    tasks = []
-    for sd in sample_dicts:
-        cp = checkpoint_dir / f"{sd['sample_id']}.json"
-        expected_fp = checkpoint_fingerprint(Sample(**sd), args.data_dir, worker_params)
-        if args.resume and cp.exists():
-            cached = json.loads(cp.read_text())
-            if cached.get("fingerprint") == expected_fp:
-                results.append(cached)
-                logging.info("Reused validated checkpoint for %s", sd["sample_id"])
-            else:
-                logging.info("Invalidated stale checkpoint for %s", sd["sample_id"])
-                tasks.append((sd, str(args.data_dir), worker_params))
-        else:
-            tasks.append((sd, str(args.data_dir), worker_params))
-    logging.info("Processing %d FASTQ files with %d threads", len(tasks), args.threads)
-    if args.threads > 1 and len(tasks) > 1:
-        with ProcessPoolExecutor(max_workers=args.threads) as exe:
-            future_to_sample = {exe.submit(process_sample_worker, t): t[0]["sample_id"] for t in tasks}
-            for fut in as_completed(future_to_sample):
-                res = fut.result()
-                results.append(res)
-                atomic_write_text(checkpoint_dir / f"{res['sample']['sample_id']}.json", json.dumps(res, sort_keys=True) + "\n")
-                logging.info("Processed %s reads=%d mapped_nnk=%d controls=%d", res["sample"]["sample_id"], res["total_reads"], res["category_counts"].get("mapped_nnk", 0), res["category_counts"].get("mapped_control", 0))
-    else:
-        for t in tasks:
-            res = process_sample_worker(t)
-            results.append(res)
-            atomic_write_text(checkpoint_dir / f"{res['sample']['sample_id']}.json", json.dumps(res, sort_keys=True) + "\n")
-            logging.info("Processed %s reads=%d mapped_nnk=%d controls=%d", res["sample"]["sample_id"], res["total_reads"], res["category_counts"].get("mapped_nnk", 0), res["category_counts"].get("mapped_control", 0))
-    order = {s.sample_id: s.order for s in bundle.samples}
-    results.sort(key=lambda r: order[r["sample"]["sample_id"]])
-    for r in results:
-        cats = r["category_counts"]
-        if sum(int(cats.get(c, 0)) for c in READ_CATEGORIES) != r["total_reads"]:
-            logging.error("Count conservation failed for %s", r["sample"]["sample_id"])
-            return 1
-    summary = count_outputs(bundle, results, out, params)
-    logging.info("Completed. total_reads=%d mapped_nnk=%d controls=%d", summary["total_reads"], summary["category_totals"]["mapped_nnk"], summary["category_totals"]["mapped_control"])
-    return 0
+def main(argv=None):
+    from shared.experiment import run
+    return run(parse_args(argv))
 
 
 if __name__ == "__main__":
