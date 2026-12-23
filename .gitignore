@@ -26,3 +26,12 @@ library-description-*.xlsx
 checkpoints/
 run_parameters.json
 run_summary.json
+*.fastqsanger
+*.fastq.gzip
+*.fq.gzip
+*barcode*.fa
+*barcode*.fasta
+*barcode*.txt
+*barcode*.json
+barcode_coverage.svg
+*.sqlite*

@@ -1,6 +1,6 @@
 # SIMBA library matching and read quantification
 
-Count demultiplexed single-end FASTQ reads against a reference workbook. The
+Count pooled or demultiplexed single-end FASTQ reads against a reference workbook. The
 classic workflow quantifies predefined DNA sequences and groups their counts
 by original peptide entry. The NNK workflow expands single randomized codons
 and counts variants and fixed controls. Both strict workflows use exact DNA
@@ -20,10 +20,12 @@ $py = ".\.venv\Scripts\python.exe"
 & $py examples/generate.py
 & $py scripts/count_classic_fastq.py --experiment-dir tmp/classic/demo --dry-run
 & $py scripts/count_classic_fastq.py --experiment-dir tmp/classic/demo
+& $py scripts/count_classic_fastq.py --experiment-dir tmp/classic/demo --pooled-raw --suggest-read-length
+& $py scripts/count_classic_fastq.py --experiment-dir tmp/classic/demo --pooled-raw --insert-length 54
 & $py scripts/count_nnk_fastq.py --experiment-dir tmp/NNK/demo
 ```
 
-The generator creates two fresh workbooks and nested ZIP/gzip datasets under
+The generator creates two fresh workbooks, two pooled technical lanes, a barcode map and nested ZIP/gzip datasets under
 `tmp/`. Run it once per fresh workspace. It refuses to replace existing
 example directories. The synthetic classic library intentionally includes a
 one-synonym entry to demonstrate the warning.
@@ -63,12 +65,12 @@ data/
 ```
 
 The script checks its library design against the parent directory. The experiment
-is the directory basename. Each gzip file holds one condition identified by
+is the directory basename. Each split gzip file holds one condition identified by
 removing exactly `.fastqsanger.gz` from its basename. Punctuation and case are
-preserved. Duplicate conditions within an experiment, including Windows case
+preserved. Duplicate conditions within one sequencing source, including Windows case
 collisions, are errors. Different experiments may use identical condition names.
 
-Discovery searches the experiment root for a workbook and a ZIP, and searches
+Discovery searches the experiment root for a workbook and ZIPs, and searches
 recursively for extracted FASTQs. ZIP members stream directly through gzip.
 Internal folder names may differ from the archive stem. Unrelated archive files
 are ignored with warnings. Use explicit overrides for multiple candidates.
@@ -77,12 +79,197 @@ Choose either archived or extracted input. Never combine both in one run.
 Keep private inputs under `data/` and results under `outputs/`. Both are ignored
 by Git. Treat custom output paths, logs and checkpoints as private too.
 
+## Technical lanes and pooled reads
+
+Both strict scripts use the same condition-level matcher. The default split
+workflow streams one condition from each selected archive into the same
+counter. The pooled workflow assigns reads first, then passes the trimmed
+sequence and corresponding quality slice into that matcher. The complete
+condition identifier is the grouping key. Lane numbers never create or merge
+biological replicates. Count tables, frequencies and the QC workbook use
+combined counts. Technical QC retains the input breakdown.
+
+### Select one workflow
+
+* **Default split mode** ignores pooled FASTQs. It selects all root ZIPs
+  with matching sets of condition filenames, or recursively discovers extracted
+  `.fastqsanger.gz` files. Duplicate basenames within one source fail. The same
+  basename in different archives contributes to one condition. Use repeated
+  `--archive PATH` to select particular ZIPs, or `--data-dir DIR` to choose an
+  extracted set. Ambiguous source types, repeated archives and identical
+  archive manifests fail. Only put technical lanes for one experiment here.
+* **Pooled mode** uses `--pooled-raw` and only top-level single-end
+  `.fastq.gz` or `.fq.gz` files. It ignores split files, ZIPs and subdirectories.
+  Use repeated `--raw-file PATH` for an explicit list. Automatic selection
+  refuses paired R2 filenames. Do not select paired mates as lanes. Repeated
+  files, links to the same file, duplicate basenames and renamed byte copies
+  fail. The pipeline does not deduplicate individual reads across overlapping
+  exports. Select independent sequencing inputs.
+* **External files** can stay on other drives. All file options accept absolute
+  paths including spaces. Keep the experiment directory for its design and name.
+  Use that experiment's own `--workbook PATH`. No reference is shared between
+  experiments. Use `--barcodes PATH` to select the barcode definition. The
+  default for pooled reads is `barcodes.csv` inside the experiment directory.
+
+### Barcode definitions and filtering
+
+Supply a UTF-8 CSV or TSV with a header. These are synthetic entries from
+`examples/generate.py`.
+
+```csv
+condition,forward,reverse
+sample_1-t0,ACGTACGT,AGACCT
+sample_2-t0,ACGTACGT,CGTACA
+```
+
+Use the exact condition basename without the FASTQ suffix and both barcodes
+**as sequenced in the forward read**. Convert primer-oriented metadata to the
+verified read orientation before use. The loader requires one row per condition,
+ACGT barcodes and a consistent length per side. Widths come from the table.
+NNK samples must also match the workbook manifest. In split mode filenames
+define the expected set by default. Supplying `--barcodes` explicitly declares
+the expected set, permits absent members across lanes and counts absent
+conditions as zero. Check for missing files before using this option. Unknown
+conditions and physically empty FASTQs remain errors.
+
+```text
+original read
+[forward barcode][5' anchor][coding insert][3' anchor][reverse barcode][possible tail]
+                 |------- inter-barcode span --------|
+                             |--insert--|
+```
+
+1. Match the forward barcode exactly at offset zero. Locate an exact 3′ anchor
+   followed immediately by the matching reverse barcode. The barcode may be
+   internal to the read. The anchor requirement prevents a short barcode
+   occurring inside the insert from truncating the read. A damaged 3′ anchor
+   can therefore prevent assignment. The upstream barcode search assumes R1
+   orientation. No automatic reverse complementation of barcode definitions,
+   approximate matching or correction is performed.
+2. Zero matching pairs means unassigned. Multiple matching positions or a
+   barcode pair shared by multiple conditions means ambiguous. Only a unique
+   assignment enters coverage QC. Remove both barcodes and any trailing bases.
+3. Apply the existing exact two-orientation extraction and Phred filtering.
+   The mandatory **`--insert-length N`** counts bases strictly between the end
+   of the 5′ anchor and the start of the 3′ anchor. Exclude both anchors,
+   both barcodes and all exterior sequence. It is neither the original FASTQ
+   length nor the complete PCR product length. The complete physical amplicon
+   can include unsequenced primer regions. With 21 and 17 base anchors and
+   a 54 base insert, the expected inter-barcode span is 92 bases, and the
+   barcode-inclusive portion with 8 and 6 base barcodes is 106 bases.
+   Repeat the option for distinct expected classes, for example
+   `--insert-length 54 --insert-length 48` for an NNK design with controls.
+   Values must exist in the experiment workbook. Other lengths fail the length
+   check, even when they are frequent. No frameshift rescue is attempted.
+
+### Suggest a length before counting
+
+`--pooled-raw --suggest-read-length` reads the first 10,000 records **per file**
+unless limited by `--max-reads-per-file`. This read-only JSON diagnostic needs
+no barcode table or workbook. It uses the conserved default anchors described
+below, or explicit overrides. It counts unique ordered anchor extractions in
+either orientation, reports ambiguous and uninformative records separately,
+and pools the histograms by read count. A tied mode has no suggestion. Warnings
+mark fewer than 100 informative reads, under 10% informative reads, a runner-up
+at least 80% as frequent as the mode, or disagreement between input modes.
+A common deletion can dominate a prefix. Confirm the design against the
+workbook before choosing a length. Suggestions never initiate a production run.
+A pooled `--dry-run` with the length and metadata also checks barcode assignment
+on up to 10,000 records per file.
+
+### PowerShell examples
+
+These commands assume local experiment folders and the corresponding reference
+and barcode files. The HTS2 example uses a 144-base coding insert from the
+200-base construct workbook. Run one production command per experiment and mode. Use
+`--max-reads-per-file 1000` for a separate limited run.
+
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+$cli = "scripts/count_classic_fastq.py"
+$h3 = "data/classic/HTS3"
+$h2 = "data/classic/HTS2"
+
+# Split inputs, including both compatible HTS2 ZIPs
+& $py $cli --experiment-dir $h3
+& $py $cli --experiment-dir $h2
+
+# Advisory diagnostics for each experiment
+& $py $cli --experiment-dir $h3 --pooled-raw --suggest-read-length
+& $py $cli --experiment-dir $h2 --pooled-raw --suggest-read-length
+
+# Pooled counting
+& $py $cli --experiment-dir $h3 --pooled-raw --insert-length 54
+$length2 = 144
+& $py $cli --experiment-dir $h2 --pooled-raw --insert-length $length2
+
+# Select external files and change the coverage warning threshold
+$external = Read-Host "Absolute path to the study folder"
+& $py $cli --experiment-dir $h2 --pooled-raw --insert-length $length2 `
+  --raw-file "$external\lane 1.fastq.gz" --raw-file "$external\lane 2.fastq.gz" `
+  --workbook "$external\library-description-classic.xlsx" `
+  --barcodes "$external\barcodes.csv" --coverage-fold 50 --output-dir outputs/external-check
+
+# Select split ZIPs explicitly instead
+& $py $cli --experiment-dir $h2 --archive "$external\split 1.zip" `
+  --archive "$external\split 2.zip" --workbook "$external\library-description-classic.xlsx" --dry-run
+```
+
+### Technical QC and recovery
+
+Pooled results default to `outputs/pooled-raw/<design>/<experiment>/`.
+Limited pooled runs use `outputs/validation/pooled-raw/<design>/<experiment>/first-N/`.
+In split mode a read limit applies per member, in raw mode per original file.
+Equal caps per split member conceal real coverage differences. Use complete
+split counts to assess coverage. In both modes inspect the following files.
+
+| File | Meaning |
+|---|---|
+| barcode_coverage.csv and .svg | Sorted assigned counts, share of all assignments, fraction of best, best divided by sample, threshold, status and reason. Chart uses log(1 + count) and marks zeros |
+| condition_input_qc.csv | Assigned and downstream terminal counts per condition and sequencing input. Extracted directories form one logical input |
+| read_accounting.csv | Per-input and combined raw, assigned, rejected, lookup, matched and unmatched counts |
+| run_parameters.json and run_summary.json | Source identifiers, metadata checksums, mode, thresholds, selected lengths, completion status, combined accounting and warning list |
+
+Coverage uses **assigned reads before insert-length, coding quality and reference
+checks**. In split mode only the records retained by the upstream demultiplexer
+are observable. Raw, unassigned and ambiguous assignment counts are `NA` there.
+A condition warns when its count times `--coverage-fold` (default 100, greater
+than one) is at most the maximum, including equality. Zero assignments warn
+without removing the sample. Undefined ratios are `NA`, including an entirely
+unassigned experiment. Low match efficiency alone never triggers this warning.
+
+For pooled data, raw = assigned + unassigned + ambiguous assignment. Assigned =
+malformed + missing anchor + ambiguous extraction + unexpected length +
+ambiguous base + low quality + reaching lookup. Reaching lookup = matched +
+unmatched. These are nested totals. Corrupt or malformed inputs fail the run.
+The downstream read-length histogram describes the trimmed inter-barcode
+sequence. The condition processing time in pooled mode is accumulated matching
+worker time. Use the run summary for elapsed wall time.
+
+Split conditions run independently. Pooled files stream once in bounded batches
+of 10,000 reads, with up to two pending batches per worker. One reader handles
+gzip decompression. No intermediate FASTQs are needed. Worker settings trade
+CPU time against memory and serialization overhead. Multi-input pooled runs
+save an atomic SQLite snapshot between completed inputs including unmatched
+counts. Resume rereads an interrupted input from its start. Leave space for
+temporary SQLite files and the previous snapshot. Finished combined conditions
+have the usual JSON checkpoints. Keep pooled, split and historical results in
+separate directories.
+
 ### Workbook formats
 
-**Classic.** Exactly one sheet must have the headers `Name` and `Full sequence`.
-Each name is a peptide sequence followed by a hyphen and a positive synonym
+**Classic.** Exactly one sheet must have a supported header in the first two
+rows. With `Name` and `Full construct`, the case-sensitive identifier before
+`_opt1`, `_opt2`, etc. is the peptide entry. The coding sequence supplies
+the amino acid sequence. All synonyms must translate identically. Empty
+auxiliary columns are ignored. A descriptive name does not independently
+validate a mutation annotation.
+
+With `Name` and `Full sequence`, each name is a peptide sequence followed by a hyphen and a positive synonym
 number, for example `aAAAAAAAAAAAAAAAAA-1`. The original case-sensitive prefix
-identifies the peptide. The uppercase sequence validates translation. Each
+identifies the peptide. The uppercase sequence validates translation.
+
+In both layouts each
 oligonucleotide must contain two conserved 28-base flanks surrounding its
 coding DNA (54 bases for an 18-residue peptide). Both flanks must be consistent
 within the workbook. Additional named columns are retained with an
@@ -133,7 +320,7 @@ Legacy NNK invocation remains available for an explicit workbook and folder.
 | `--verbose` | Include diagnostic tracebacks |
 | NNK only | `--max-n` defaults to 0. Existing QC thresholds `--qc-min-mapping-rate` and `--qc-min-replicate-corr` remain available |
 
-Production runs write to `outputs/<design>/<experiment>/`. Limited runs write to
+Split production runs write to `outputs/<design>/<experiment>/`. Limited split runs write to
 `outputs/validation/<design>/<experiment>/first-N/` or to
 `<custom-output>/validation/first-N/`. Their summary status is
 `validation_complete`. Only a production summary with `status=complete`

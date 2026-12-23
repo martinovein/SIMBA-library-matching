@@ -33,7 +33,9 @@ from shared.extraction import (
     find_one, phred_scores, reverse_complement,
 )
 
-PIPELINE_VERSION = "0.2.0"
+PIPELINE_VERSION = "0.3.0"
+DEFAULT_LEFT = "TCAGCCTCTTCATCTGGC"
+DEFAULT_RIGHT = "GGTGGAGGATCCGGAGG"
 REFERENCE_EXPANSION_VERSION = "0.1.0"
 DNA_BASES = set("ACGT")
 NNK_CODONS = [a + b + k for a in "ACGT" for b in "ACGT" for k in "GT"]
@@ -247,7 +249,7 @@ def find_observed_anchor(full_5: str, full_3: str, anchor5_override: str | None,
     else:
         suffix = normalize_dna(full_5)
         core = "CAGCCTCTTCATCTGGC"
-        anchor5 = "TATG" + core if suffix.endswith("TCAGCCTCTTCATCTGGC") else suffix[-21:]
+        anchor5 = "TATG" + core if suffix.endswith(DEFAULT_LEFT) else suffix[-21:]
     if anchor3_override:
         anchor3 = normalize_dna(anchor3_override)
     else:

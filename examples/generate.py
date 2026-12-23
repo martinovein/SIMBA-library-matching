@@ -57,6 +57,20 @@ def nnk(folder):
     archive(folder, {"sample": record("GCTGCT") * 2 + record("TTC")})
 
 
+def pooled(folder):
+    """Technical lanes sharing sample identities with the synthetic archive."""
+    (folder / "barcodes.csv").write_text(
+        "condition,forward,reverse\nsample_1-t0,ACGTACGT,AGACCT\nsample_2-t0,ACGTACGT,CGTACA\n",
+        encoding="ascii")
+    for lane, reads in enumerate([[(0, DNA[0]), (1, DNA[3]), (0, "C"*54)],
+                                  [(0, DNA[0]), (0, DNA[1]), (1, DNA[2])]], 1):
+        with gzip.open(folder / f"lane {lane}.fastq.gz", "xt") as fh:
+            for index, dna in reads:
+                seq = "ACGTACGT" + A + dna + B + ("AGACCT", "CGTACA")[index] + "AGATCG"
+                fh.write(f"@synthetic\n{seq}\n+\n{'I' * len(seq)}\n")
+
+
 if __name__ == "__main__":
     classic(Path("tmp/classic/demo"))
+    pooled(Path("tmp/classic/demo"))
     nnk(Path("tmp/NNK/demo"))
