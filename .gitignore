@@ -39,3 +39,6 @@ barcode_coverage.svg
 *.fa
 *.fna
 barcode_validation.json
+experimental-qc/
+qc_config.json
+*.csv.gz

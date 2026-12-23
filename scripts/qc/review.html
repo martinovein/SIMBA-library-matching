@@ -1,0 +1,112 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Experimental QC · SIMBA</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1180px;padding:0 20px 70px;background:#f3f6f7;color:#17364a;font:16px/1.55 system-ui}
+nav{position:sticky;top:0;background:#113448;padding:12px;z-index:1;display:flex;flex-wrap:wrap;gap:14px}nav a{color:white;font-size:14px}
+a{color:#006966}h1{font-size:36px;margin-bottom:0}h2{border-top:4px solid #14857e;padding-top:14px;scroll-margin-top:100px}
+article{background:white;padding:18px;margin:12px 0;border-radius:8px}select,input{font:inherit;max-width:100%;margin:4px;padding:5px;border:1px solid #9db4be;border-radius:5px}
+img{display:block;max-width:100%;max-height:780px;margin:auto}canvas{width:100%;max-width:800px;display:block;margin:auto}
+table{border-collapse:collapse;font-size:14px;white-space:nowrap}td,th{padding:6px 12px;border-bottom:1px solid #dde7e7}th{position:sticky;top:0;background:#deeeeb;text-align:left}
+.grid{max-height:400px;overflow:auto}pre{white-space:pre-wrap;font:inherit}output{display:block;min-height:28px;font-weight:bold;color:#006966}small{color:#476272}
+</style>
+<body><h1>SIMBA / Experimental QC</h1><p id="subtitle"></p><nav id="menu"><a href="#overview">Overview</a></nav>
+<main id="root"></main>
+<script>
+const data=__DATA__,root=document.querySelector('main'),nav=document.querySelector('nav')
+function el(parent,tag,text='',cls=''){
+ const e=document.createElement(tag);parent.append(e);e.textContent=text;e.className=cls;return e
+}
+function link(p,t,url){el(p,'a',t).href=url}
+function select(p,list,fn){
+ const s=el(p,'select');for(const t of list)el(s,'option',t);s.onchange=fn;return s
+}
+function tables(p,sets){
+ const box=el(p,'article'),sel=select(box,Object.keys(sets),draw),a=el(box,'a','Download CSV'),f=el(box,'div'),total=el(box,'small'),grid=el(box,'div','','grid')
+ function draw(){
+  const {rows,path}=sets[sel.value];a.href=path;f.replaceChildren()
+  const keys=Object.keys(rows[0]),q=el(f,'input');q.placeholder='Search rows';q.oninput=filter
+  const filters=keys.filter(k=>['construct','replicate','time','profile','control','threshold','methods'].includes(k))
+   .map(k=>[k,select(f,['All '+k,...new Set(rows.map(r=>r[k]).filter(x=>x!=null))],filter)])
+  function filter(){
+   const list=rows.filter(r=>filters.every(([k,s])=>!s.selectedIndex||String(r[k])===s.value)&&Object.values(r).join(' ').toLowerCase().includes(q.value.toLowerCase()))
+   total.textContent=list.length+' rows · first 500 shown · CSV retains full precision'
+   grid.replaceChildren();const t=el(grid,'table'),head=el(t,'tr')
+   keys.forEach(k=>el(head,'th',k));for(const row of list.slice(0,500)){const tr=el(t,'tr');keys.forEach(k=>el(tr,'td',row[k]??'—'))}
+  } filter()
+ } draw()
+}
+function graph(p){
+ const canvas=el(p,'canvas');canvas.width=900;canvas.height=540;const ctx=canvas.getContext('2d')
+ return function(x,y,u,v,xlabel,ylabel){
+  ctx.clearRect(0,0,900,540);ctx.font='16px system-ui';ctx.textAlign='center'
+  const X=a=>100+760*(a-x)/(y-x),Y=b=>464-420*(b-u)/(v-u)
+  ctx.strokeStyle='#d5e0e5';ctx.fillStyle='#17364a'
+  for(let i=0;i<=5;i++){
+   const a=x+i*(y-x)/5,b=u+i*(v-u)/5
+   ctx.beginPath();ctx.moveTo(X(a),44);ctx.lineTo(X(a),464);ctx.moveTo(100,Y(b));ctx.lineTo(860,Y(b));ctx.stroke()
+   ctx.fillText(a.toFixed(2),X(a),490);ctx.fillText(b.toFixed(2),61,Y(b)+5)
+  }
+  ctx.fillText(xlabel,480,529);ctx.save();ctx.translate(16,250);ctx.rotate(-Math.PI/2);ctx.fillText(ylabel,0,0);ctx.restore()
+  return {ctx,X,Y,canvas}
+ }
+}
+function pca(p){
+ const b=el(p,'article'),sel=select(b,Object.keys(data.points),draw),by=select(b,['time','construct','replicate'],draw)
+ const legend=el(b,'div'),read=el(b,'output'),plot=graph(b)
+ function draw(){
+  const {rows,xy,variance}=data.points[sel.value],key=by.value
+  const values=[...new Set(data.samples.map(s=>s[key]??'Input'))]
+  const palette=data.palette
+  const col=v=>palette[values.indexOf(v)%palette.length]
+  legend.replaceChildren();values.filter(v=>rows.some(i=>(data.samples[i][key]??'Input')===v)).forEach(v=>el(legend,'span',' ● '+v+'  ').style.color=col(v))
+  const bounds=j=>{const a=xy.map(v=>v[j]),d=Math.max(...a)-Math.min(...a)||1;return [Math.min(...a)-d*.05,Math.max(...a)+d*.05]}
+  const {ctx,X,Y,canvas}=plot(...bounds(0),...bounds(1),...variance.map((v,i)=>'PC'+(i+1)+' · '+(v*100).toFixed(1)+'%'))
+  read.textContent='Hover to identify a sample · square marks A, diamond marks B, triangle marks input'
+  xy.forEach(([x,y],j)=>{
+   const m=data.samples[rows[j]],a=X(x),b=Y(y);ctx.fillStyle=col(m[key]??'Input');ctx.beginPath()
+   if(m.sample_type==='input'){ctx.moveTo(a,b-9);ctx.lineTo(a-8,b+7);ctx.lineTo(a+8,b+7);ctx.closePath()}
+   else if(m.class==='test')ctx.arc(a,b,5,0,7)
+   else if(m.class==='reference 2'){ctx.moveTo(a,b-8);ctx.lineTo(a-8,b);ctx.lineTo(a,b+8);ctx.lineTo(a+8,b);ctx.closePath()}
+   else ctx.rect(a-6,b-6,12,12)
+   ctx.fill();ctx.strokeStyle=m.class==='test'?'white':'black';ctx.stroke()
+  })
+  canvas.onmousemove=e=>{
+   const d=xy.map(([x,y])=>Math.hypot(X(x)-e.offsetX*900/canvas.clientWidth,Y(y)-e.offsetY*540/canvas.clientHeight))
+   read.textContent=d.map((z,i)=>z<12?data.samples[rows[i]].condition:'').filter(Boolean).join(' · ')
+  }
+ } draw()
+}
+function density(p,sets){
+ const box=el(p,'article'),sel=select(box,Object.keys(sets),draw),type=select(box,Object.keys(Object.values(sets)[0]),draw),plot=graph(box)
+ el(box,'small','Darker bins contain more peptides. Axes use log₂ normalized frequency or paired log₂ change. Differences use left minus right.')
+ function draw(){
+  const [a,b,c,d,z]=sets[sel.value][type.value],h=type.selectedIndex
+  const {ctx,X,Y}=plot(a,b,c,d,['Left','Mean','Difference'][h],['Right','Difference','Peptides'][h])
+  if(h===2){ctx.fillStyle='#107875';z.forEach((v,i)=>ctx.fillRect(100+i*760/55,Y(v),13,464-Y(v)));return}
+  const top=Math.max(...z.map(t=>t[2]))
+  for(const [i,j,n] of z){ctx.fillStyle='rgba(0,95,107,'+(.15+.85*Math.log1p(n)/Math.log1p(top))+')';ctx.fillRect(100+i*760/55,464-(j+1)*420/55,14,8)}
+ }draw()
+}
+document.querySelector('#subtitle').textContent=data.experiment+'   /   Exploratory measurements · no exclusions'
+el(root,'h2','Overview').id='overview';const lead=el(root,'article');data.summary.forEach(x=>el(lead,'p',x))
+tables(root,{Samples:{rows:data.samples,path:'sample_metadata.csv'}})
+const notes={
+ similarity:'Global uses experimental samples. With_input adds the library. Abundances use CLR unless marked log. Paired changes use a common baseline mask. C numbers follow construct order in the metadata.',
+ replicates:'Each construct is assessed independently. Rank 1 means weakest mean agreement within a group. All replicates remain included.',
+ references:'A and B are separate series. C averages changes and D pools counts within labels. Matching replicate numbers are labels only. Compare independent rows with method equal to other for reproducibility.',
+ synonyms:'Initial imbalance and change agreement are separate. Retention counts evaluable encodings. Each pair uses its own baseline mask.',
+ controls:'Trajectories retain low counts. Filter discrimination for false to inspect exceptions. Input has no baseline or time. Raw fold omits the pseudocount.'}
+for(const s of data.sections){
+ link(nav,s.title,'#'+s.key);el(root,'h2',s.title).id=s.key;el(root,'p',notes[s.key])
+ if(s.key==='similarity'&&Object.keys(data.points).length)pca(root)
+ if(s.figures.length){
+  const box=el(root,'article'),choose=select(box,s.figures,draw),a=el(box,'a'),img=el(a,'img')
+  function draw(){img.alt=choose.value;img.src='figures/'+choose.value+'.png';a.href='figures/'+choose.value+'.svg'}
+  draw();el(box,'small','Choose a figure above. Click the preview for the vector version.')
+ }
+ if(Object.keys(s.scatter).length)density(root,s.scatter)
+ if(Object.keys(s.tables).length)tables(root,s.tables)
+}
+link(nav,'Methods','#methods');el(root,'h2','Methods & files').id='methods';el(root,'pre',data.methods)
+for(const file of ['SUMMARY.md','run_parameters.json','coverage.csv',...data.links])link(el(root,'div'),file,file)
+</script></body></html>

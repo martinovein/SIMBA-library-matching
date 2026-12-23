@@ -6,6 +6,67 @@ by original peptide entry. The NNK workflow expands single randomized codons
 and counts variants and fixed controls. Both strict workflows use exact DNA
 matching. This project stops at counts, within-condition frequencies and QC.
 
+## Experimental QC from completed classic counts
+
+The separate experimental QC command (0.4.0) reads completed classic production
+exports from the existing 0.3.1 counter. It never opens sequencing files.
+NumPy and SciPy provide matrix algebra, rank statistics and clustering.
+Pandas reads count tables in chunks. Matplotlib renders offline SVG and PNG
+figures. Install them with the updated requirements. From a fresh checkout
+with a Python 3.10+ virtual environment, run this synthetic PowerShell example.
+
+```powershell
+python -m pip install -r requirements.txt
+python examples/generate_qc.py outputs/demo-counts
+python scripts/experimental_qc.py --input-dir outputs/demo-counts --config outputs/demo-counts/qc_config.json --output-dir outputs/experimental-qc/demo
+Start-Process outputs/experimental-qc/demo/index.html
+python -m pytest -q
+```
+
+For private experiments, pass a completed classic output directory and a
+private JSON design file. Keep both and all reports under ignored `outputs/`.
+Use a new report directory for each run. The command refuses existing destinations
+or review archives. An interrupted directory can be incomplete. Confirm that
+`run_parameters.json` exists and the adjacent review ZIP opens successfully.
+
+The six inputs are `run_parameters.json`, `run_summary.json`, `condition_qc.csv`,
+`reference_library.csv`, `dna_counts.csv` and `peptide_counts.csv`. The loader
+checks run identity and completion, positive depth, unique mappings, complete
+count grids, normalized frequencies and exact aggregation per peptide and sample.
+It hashes all six files before and after the analysis.
+
+Use the generated example config as a template. Supply `experiment`, `input`,
+`constructs`, `replicates` and ascending integer `times` to validate the full
+experimental design. Omitted axes are inferred from observed combinations,
+so completely absent levels cannot then be detected. The default condition
+format is `North-REP1-T0`. An optional Python regular expression `pattern`
+must match the entire name and capture named groups `construct`, `replicate`
+and `time`. The input library has its own identifier and no experimental labels.
+Set `references` to two distinct construct names in A, B order.
+Each control specifies `name`, amino acid `sequence`, `role` (positive or
+negative), optional plotting `color` and optional peptide `id` to disambiguate
+identical sequences. Omitting references or controls skips that section.
+Repeat `--skip` with similarity, replicates, references, synonyms or controls
+to omit further sections. Core integrity checks always run.
+
+The defaults are `--pseudocount 0.5 --min-t0 10 --min-dna-t0 10`.
+See [definitions and limitations](scripts/qc/methods.md) for all transformations,
+denominators and masks. Exploratory changes are paired within construct and
+replicate. Matching labels between reference series do not prove experimental
+pairing. Avoid using agreement with a component to validate a combined reference.
+No sample is removed and no interaction score is computed.
+
+Start with `index.html`. Use the plot selectors, hover over PCA points and filter
+the summary tables. CSV files retain full precision. The five numbered folders
+contain sample geometry and ordered distance matrices, replicate comparisons,
+reference sensitivity, DNA consistency and control trajectories.
+Each PCA has separate scores and compressed loadings. Large detail tables use
+gzip. `SUMMARY.md`, `coverage.csv`, `sample_metadata.csv` and `run_parameters.json`
+record the overview and provenance. The adjacent `-review.zip` contains the
+offline site, figures and uncompressed summary exports, including private
+identifiers. Extract it before opening. It omits original count tables and
+compressed details. Keep it private.
+
 ## Install and reproduce the examples
 
 Use Python 3.10+ and PowerShell from the repository root. The requirements
