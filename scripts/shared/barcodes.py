@@ -1,16 +1,67 @@
 """Exact barcode lookup and advisory insert-length measurements."""
 from collections import Counter, defaultdict
 import csv
+import re
 from itertools import islice
 
 from .fastq_io import records
 from .extraction import extract_read
 
 
+FASTA = {".fasta", ".fa", ".fna"}
+
+
+def discover(folder):
+    candidates = []
+    for path in folder.iterdir():
+        if not path.is_file() or path.name.startswith(("~$", ".")):
+            continue
+        suffix = path.suffix.lower()
+        if suffix in FASTA:
+            candidates.append(path)
+        elif suffix in {".csv", ".tsv"}:
+            with path.open(encoding="utf-8-sig") as fh:
+                header = next(csv.reader(fh, delimiter="\t" if suffix == ".tsv" else ","), [])
+            if "barcode" in path.stem.lower() or {"condition", "forward", "reverse"} <= set(header):
+                candidates.append(path)
+    if len(candidates) != 1:
+        raise ValueError(f"Expected one barcode definition, found {sorted(p.name for p in candidates)}. "
+                         "Select a file with --barcodes")
+    return candidates[0]
+
+
+def linked_records(fh):
+    def parse(name, parts):
+        match = re.fullmatch(r"\^([ACGTacgt]+)\.\.\.([ACGTacgt]+)", "".join(parts))
+        if not name.strip() or not match:
+            raise ValueError(f"Invalid FASTA record {name!r}. Expected >condition and ^FORWARD...REVERSE")
+        return dict(condition=name, forward=match[1], reverse=match[2])
+
+    name = None
+    parts = []
+    for line in fh:
+        line = line.rstrip("\r\n")
+        if not line:
+            continue
+        if line.startswith(">"):
+            if name is not None:
+                yield parse(name, parts)
+            name, parts = line[1:], []
+        elif name is None:
+            raise ValueError("Missing FASTA condition header")
+        else:
+            parts.append(line)
+    if name is None:
+        raise ValueError("Empty barcode FASTA")
+    yield parse(name, parts)
+
+
 def load(path):
     if not path.is_file():
         raise ValueError("Missing barcode metadata. Supply --barcodes with condition,forward,reverse")
     with path.open(encoding="utf-8-sig", newline="") as fh:
+        if path.suffix.lower() in FASTA:
+            return index(linked_records(fh))
         reader = csv.DictReader(fh, delimiter="\t" if path.suffix.lower() == ".tsv" else ",")
         if not {"condition", "forward", "reverse"} <= set(reader.fieldnames or []):
             raise ValueError("Expected condition,forward,reverse barcode columns in read orientation")
@@ -33,6 +84,16 @@ def index(rows):
         raise ValueError("Expected nonempty metadata with consistent barcode widths")
     fw, rw = widths.pop()
     return sorted(names), (fw, rw, {k: dict(v) for k, v in pairs.items()})
+
+
+def validation(names, lookup):
+    fw, rw, pairs = lookup
+    groups = [values for options in pairs.values() for values in options.values()]
+    return dict(records=len(names), unique_conditions=len(set(names)), unique_forward=len(pairs),
+                unique_reverse=len({r for options in pairs.values() for r in options}),
+                unique_pairs=len(groups), forward_lengths={fw: len(names)}, reverse_lengths={rw: len(names)},
+                duplicate_pairs=[v for v in groups if len(v) > 1], duplicate_conditions=[],
+                invalid_records=0, missing_sequences=0, orientation="as_sequenced")
 
 
 def assign(seq, lookup, right):
@@ -70,11 +131,12 @@ def suggest(raw, left, right, limit, lookup=None):
     inputs = {}
     all_totals, all_lengths = Counter(), Counter()
     for src in raw:
-        totals, lengths = Counter(), Counter()
+        totals, lengths, original = Counter(), Counter(), Counter()
         for i, _, seq, _, qual, error in islice(records(src), limit):
             if error:
                 raise ValueError(f"{src.filename} record {i}: {error}")
             totals["total"] += 1
+            original[len(seq)] += 1
             if lookup:
                 _, category = assign(seq.upper(), lookup, right)
                 totals["barcode_" + category] += 1
@@ -84,6 +146,7 @@ def suggest(raw, left, right, limit, lookup=None):
             elif ext and ext.coding:
                 lengths[len(ext.coding)] += 1
         inputs[src.filename] = distribution(totals, lengths)
+        inputs[src.filename]["original_lengths"] = dict(original)
         if lookup:
             if not totals["total"]:
                 raise ValueError(f"Empty pooled input: {src.filename}")

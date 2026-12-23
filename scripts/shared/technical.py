@@ -33,6 +33,9 @@ def report(out, params, results, audit):
             details.append(dict(base, condition=result["condition"], input=lane, **breakdown(counts)))
         if dict(combined) != result["category_counts"] or sum(combined.values()) != result["total_reads"]:
             raise ValueError(f"Input totals disagree for {result['condition']}")
+        if (sum(result["dna_counts"].values()) != combined["mapped_nnk"] or
+                sum(result["control_counts"].values()) != combined["mapped_control"]):
+            raise ValueError(f"Reference counts disagree for {result['condition']}")
         coverage.append(dict(base, condition=result["condition"], assigned_reads=result["total_reads"]))
     total = sum(r["assigned_reads"] for r in coverage)
     best = max(r["assigned_reads"] for r in coverage)
@@ -60,6 +63,9 @@ def report(out, params, results, audit):
                                unassigned=raw.get("unassigned", 0) if audit else "NA",
                                ambiguous_assignment=raw.get("ambiguous", 0) if audit else "NA", **stages))
 
+    if audit and (set(lanes) != set(audit) or any(set(c) - {"assigned","ambiguous","unassigned"}
+                                                   for c in audit.values())):
+        raise ValueError("Unexpected input or raw processing category")
     for lane, counts in lanes.items():
         raw = audit[lane] if audit else {}
         account(lane, counts, raw, "input")

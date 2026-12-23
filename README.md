@@ -109,11 +109,32 @@ combined counts. Technical QC retains the input breakdown.
   paths including spaces. Keep the experiment directory for its design and name.
   Use that experiment's own `--workbook PATH`. No reference is shared between
   experiments. Use `--barcodes PATH` to select the barcode definition. The
-  default for pooled reads is `barcodes.csv` inside the experiment directory.
+  pooled workflow looks for exactly one definition at the experiment root.
+  Candidates are FASTA files (`.fasta`, `.fa`, `.fna`), and CSV/TSV files with
+  the required headers or "barcode" in the filename. If there are multiple
+  candidates, select the authoritative file explicitly with `--barcodes`.
 
 ### Barcode definitions and filtering
 
-Supply a UTF-8 CSV or TSV with a header. These are synthetic entries from
+The synthetic generator writes a UTF-8 linked-adapter FASTA. The full header
+after `>` is the condition identifier, including internal spaces. Wrapped
+sequence records are supported.
+
+```text
+>sample_1-t0
+^ACGTACGT...AGACCT
+>sample_2-t0
+^ACGTACGT...CGTACA
+```
+
+The parser accepts this specific Cutadapt notation. The caret constrains the
+forward barcode to the start, and the three dots separate the two barcode
+sequences. Neither is DNA. A terminal dollar, IUPAC ambiguity codes, adapter
+options and missing components are rejected. The exact matching rules below
+apply independently of any historical Galaxy settings. The reader uppercases
+DNA for comparison and never reverse-complements a supplied barcode.
+
+Alternatively supply a UTF-8 CSV or TSV with a header. These are synthetic entries from
 `examples/generate.py`.
 
 ```csv
@@ -229,6 +250,7 @@ split counts to assess coverage. In both modes inspect the following files.
 | condition_input_qc.csv | Assigned and downstream terminal counts per condition and sequencing input. Extracted directories form one logical input |
 | read_accounting.csv | Per-input and combined raw, assigned, rejected, lookup, matched and unmatched counts |
 | run_parameters.json and run_summary.json | Source identifiers, metadata checksums, mode, thresholds, selected lengths, completion status, combined accounting and warning list |
+| barcode_validation.json | Validated barcode and pair counts, lengths, orientation and any shared pairs. Missing or malformed definitions and duplicate identifiers fail at load time |
 
 Coverage uses **assigned reads before insert-length, coding quality and reference
 checks**. In split mode only the records retained by the upstream demultiplexer
@@ -255,6 +277,57 @@ counts. Resume rereads an interrupted input from its start. Leave space for
 temporary SQLite files and the previous snapshot. Finished combined conditions
 have the usual JSON checkpoints. Keep pooled, split and historical results in
 separate directories.
+
+### Independent verification
+
+After running both synthetic example workflows, verify exported integers,
+frequency denominators, complete reference blocks, synonymous sums, input
+accounting and agreement between matrices. Choose a fresh destination.
+
+```powershell
+& $py scripts/verify_counts.py --pooled outputs/pooled-raw/classic/demo `
+  --historical outputs/classic/demo --output-dir outputs/validation/demo-verify
+```
+
+Omit `--historical` for pooled verification alone. Compare complete matrices
+only when their underlying inputs and reference definitions are comparable.
+The verifier expects complete classic tables in condition blocks. It also
+accepts explicitly limited runs for subset checks. A per-member limit in
+split mode does not select the same reads as a pooled prefix.
+
+For read-level validation, pair one original lane with its corresponding ZIP.
+Use unique sequencing IDs. The following example paths denote user inputs.
+
+```powershell
+& $py scripts/compare_read_ids.py --experiment-dir data/classic/study-A `
+  --raw-file "D:\study\lane.fastq.gz" --archive "D:\study\lane.zip" `
+  --insert-length 54 --skip 0 --limit 100000 --member-limit 5000 `
+  --output-dir outputs/validation/paired-A
+```
+
+This diagnostic uses the default strict Q20 classic matcher. It joins the first
+whitespace-delimited FASTQ header token exactly, scans bounded prefixes of each
+archive member and compares only observed pairs. Missing archive IDs have
+unknown historical outcomes. Duplicate IDs in the comparison fail. The
+comparison separates condition changes from recovered, lost or redirected
+counts. Internal exact reverse-barcode occurrences at historical cut sites are
+evidence of a possible mechanism and cannot establish historical intent.
+
+Concordance reports count all cells for identity, increases and decreases.
+Weighted agreement is one minus the sum of absolute differences divided by
+the sum of both count totals. Shared zeros have no influence. Relative net
+change and relative absolute difference use the historical total. Undefined
+ratios are empty in CSV and null in JSON. Results describe counts without
+downstream biological interpretation.
+
+For performance measurements, compare worker counts on identical input
+prefixes. Time a sustained middle portion separately from startup and final
+reporting (`report_seconds`). Monitor aggregate working sets, including child
+processes, and leave free space for growing SQLite spill files. A single
+reader can limit throughput even with spare CPU cores. For pooled runs the
+maximum work lost during counting is the entire current input, potentially
+hours for a large lane. A single-input job has no intermediate lane boundary.
+Use the same arguments with `--resume` after interruption.
 
 ### Workbook formats
 

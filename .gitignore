@@ -35,3 +35,7 @@ run_summary.json
 *barcode*.json
 barcode_coverage.svg
 *.sqlite*
+*.fasta
+*.fa
+*.fna
+barcode_validation.json

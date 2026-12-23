@@ -33,7 +33,7 @@ from shared.extraction import (
     find_one, phred_scores, reverse_complement,
 )
 
-PIPELINE_VERSION = "0.3.0"
+PIPELINE_VERSION = "0.3.1"
 DEFAULT_LEFT = "TCAGCCTCTTCATCTGGC"
 DEFAULT_RIGHT = "GGTGGAGGATCCGGAGG"
 REFERENCE_EXPANSION_VERSION = "0.1.0"

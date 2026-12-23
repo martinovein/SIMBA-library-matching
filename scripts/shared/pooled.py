@@ -155,8 +155,10 @@ def process(raw, samples, config, workers, save, checkpoints, signature):
                 if src.filename in audit:
                     continue
                 totals = Counter()
+                observed = 0
                 stream = batches(src, config["max_reads_per_file"])
                 for i, (counts, groups) in enumerate(bounded_map(pool, stream, workers, config), 1):
+                    observed += sum(counts.values())
                     totals.update(counts)
                     for name, data in groups.items():
                         combined[name].add(src.filename, data)
@@ -164,6 +166,9 @@ def process(raw, samples, config, workers, save, checkpoints, signature):
                         logging.info("%s: %d raw reads", src.filename, sum(totals.values()))
                 if not totals:
                     raise ValueError(f"Empty pooled input: {src.filename}")
+                if observed != sum(totals.values()) or totals["assigned"] != sum(
+                        sum(g.by_input[src.filename].values()) for g in combined.values()):
+                    raise ValueError(f"Input accounting mismatch: {src.filename}")
                 audit[src.filename] = dict(totals)
                 logging.info("%s: %s", src.filename, dict(totals))
                 if len(audit) < len(raw):

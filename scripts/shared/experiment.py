@@ -92,7 +92,7 @@ def resolve(args):
         default = Path(experiment)
     raw, sources = inputs.select(args, folder)
     if raw:
-        args.barcodes = args.barcodes or folder / "barcodes.csv"
+        args.barcodes = args.barcodes or barcodes.discover(folder)
         names, lookup = barcodes.load(args.barcodes)
         sources = {n + SUFFIX: inputs.Group(n + SUFFIX, tuple(raw)) for n in names}
         default = Path("pooled-raw") / default
@@ -278,6 +278,9 @@ def execute(args):
                    successful_conditions=0, failed_conditions=0, failures={}, reused_conditions=0)
     try:
         dump(manifest, params)
+        if args.barcodes:
+            metadata = barcodes.validation(*barcodes.load(args.barcodes))
+            dump(out / "barcode_validation.json", metadata)
         dump(out / "run_summary.json", summary)
         config = dict(settings, seq_to_variant=bundle.seq_to_variant,
                       seq_to_control=getattr(bundle, "seq_to_control", {}))
@@ -319,11 +322,13 @@ def execute(args):
         def results():
             for path in paths.values():
                 yield json.loads(path.read_text(encoding="utf-8"))
+        report_start = time.perf_counter()
         summary.update(technical.report(out, params, results, audit))
         if args.library_type == "classic":
             summary.update(reporting.classic(out, params, bundle, results))
         else:
             summary.update(nnk.count_outputs(bundle, list(results()), out, params))
+        summary["report_seconds"] = time.perf_counter() - report_start
         summary["status"] = "validation_complete" if args.max_reads_per_file else "complete"
         logging.info("%s: %s", summary["status"], out)
         return 0
